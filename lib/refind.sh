@@ -31,7 +31,7 @@ refind_install() {
     local src disk part tmp nvme_esp stage="$REFIND_DIR.new" old="$REFIND_DIR.old"
 
     src=$(findmnt -no SOURCE "$ARCH_ESP_MNT")
-    [ "$(lsblk -no PARTUUID "$src")" = "$ARCH_ESP_PARTUUID" ] || die "$ARCH_ESP_MNT không phải phân vùng $ARCH_ESP_PARTUUID ($src)"
+    _same_id "$(lsblk -no PARTUUID "$src")" "$ARCH_ESP_PARTUUID" || die "$ARCH_ESP_MNT không phải phân vùng $ARCH_ESP_PARTUUID ($src)"
     disk=/dev/$(lsblk -no PKNAME "$src")
     part=$(cat "/sys/class/block/$(basename "$src")/partition")
     [ -f "$ARCH_ESP_MNT/vmlinuz-linux" ] && [ -f "$ARCH_ESP_MNT/initramfs-linux.img" ] || die "Không thấy kernel Arch trong $ARCH_ESP_MNT"
@@ -90,7 +90,7 @@ refind_enable_fastboot() {
 
     if [ ! -f "$BK_FASTBOOT/.done" ]; then
         rm -rf "$BK_FASTBOOT"; mkdir -p "$BK_FASTBOOT"
-        cp -a /etc/default/grub "$BK_FASTBOOT/grub"
+        cp -a "${GRUB_DEFAULT_FILE:-/etc/default/grub}" "$BK_FASTBOOT/grub"
         cp -a "$REFIND_CONF" "$BK_FASTBOOT/refind.conf"
         [ -f "$GREET_BIN" ] && cp -a "$GREET_BIN" "$BK_FASTBOOT/triboot-greeting"
         touch "$BK_FASTBOOT/.done"
@@ -117,7 +117,7 @@ refind_enable_fastboot() {
 
 refind_undo_fastboot() {
     if [ -f "$BK_FASTBOOT/.done" ]; then
-        cp -a "$BK_FASTBOOT/grub" /etc/default/grub
+        grub_restore_keys "$BK_FASTBOOT/grub" GRUB_TIMEOUT GRUB_TIMEOUT_STYLE GRUB_TERMINAL_OUTPUT GRUB_THEME GRUB_GFXMODE
         [ -f "$BK_FASTBOOT/refind.conf" ] && cp -a "$BK_FASTBOOT/refind.conf" "$REFIND_CONF"
         [ -f "$BK_FASTBOOT/triboot-greeting" ] && cp -a "$BK_FASTBOOT/triboot-greeting" "$GREET_BIN"
         rm -f "$REFIND_THEME_DIR/banner.bmp" "$REFIND_THEME_DIR"/banners/*.bmp

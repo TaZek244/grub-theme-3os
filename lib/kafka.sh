@@ -76,5 +76,6 @@ kafka_preview() {
     local out="${1:-$ROOT_DIR/preview-kafka.png}"
     GIF="${out%.png}-intro.gif" GIF_START=0.3 GIF_SECONDS=4.5 GIF_INTERVAL=0.05 \
         "$KAFKA_SRC/preview-qemu.sh" "$KAFKA_OUT" "$out" 2>&1 | grep -v 'terminating on signal' || true
+    [ -f "$out" ] || die "QEMU không tạo được ảnh preview: $out"
     log_ok "Ảnh menu: $out — hiệu ứng: ${out%.png}-intro.gif"
 }

@@ -110,12 +110,45 @@ PT
 }
 
 effects_rebuild_initramfs() {
+    local rollback
+    rollback=$(mktemp)
+    cp -a "$MKINITCPIO_CONF" "$rollback"
     if ! mkinitcpio -P; then
-        log_warn "mkinitcpio lỗi — khôi phục $MKINITCPIO_CONF cũ và tạo lại initramfs để máy vẫn boot được"
-        cp -a "$BK_EFFECTS/mkinitcpio.conf" "$MKINITCPIO_CONF"
+        log_warn "mkinitcpio lỗi — khôi phục bản chụp của chính lượt cài này và tạo lại initramfs để máy vẫn boot được"
+        cp -a "$rollback" "$MKINITCPIO_CONF"
+        rm -f "$rollback"
         mkinitcpio -P || die "Tạo lại initramfs vẫn lỗi — ĐỪNG khởi động lại máy!"
         exit 1
     fi
+    rm -f "$rollback"
+}
+
+_mkinitcpio_check_hooks() {
+    if [ "${TRIBOOT_ALLOW_ENCRYPT:-0}" != 1 ] && grep -qE '^HOOKS=.*(^|[[:space:]()])(encrypt|sd-encrypt)([[:space:]()]|$)' "$MKINITCPIO_CONF"; then
+        die "HOOKS của mkinitcpio có encrypt/sd-encrypt nhưng theme Plymouth không có ô nhập mật khẩu (đặt TRIBOOT_ALLOW_ENCRYPT=1 nếu bạn tự chịu trách nhiệm)"
+    fi
+}
+
+_mkinitcpio_add_plymouth() {
+    _mkinitcpio_check_hooks
+    if ! grep -qE '^HOOKS=.*(^|[[:space:]()])plymouth([[:space:]()]|$)' "$MKINITCPIO_CONF"; then
+        awk '/^HOOKS=/ && !done {
+            if ($0 ~ /systemd/) sub(/systemd/, "systemd plymouth")
+            else if ($0 ~ /udev/) sub(/udev/, "udev plymouth")
+            else if ($0 ~ /base/) sub(/base/, "base plymouth")
+            else { print; print "HOOKS=(plymouth)"; done=1; next }
+            done=1
+        } { print }' "$MKINITCPIO_CONF" >"$MKINITCPIO_CONF.tmp" && mv -f "$MKINITCPIO_CONF.tmp" "$MKINITCPIO_CONF"
+    fi
+    grep -qE '^HOOKS=.*(^|[[:space:]()])plymouth([[:space:]()]|$)' "$MKINITCPIO_CONF" || die "Không thêm được hook plymouth vào $MKINITCPIO_CONF"
+}
+
+_mkinitcpio_remove_plymouth() {
+    awk '/^HOOKS=/ {
+        sub(/\(plymouth[[:space:]]*/, "(")
+        gsub(/[[:space:]]plymouth[[:space:]]/, " ")
+        sub(/[[:space:]]plymouth\)/, ")")
+    } { print }' "$MKINITCPIO_CONF" >"$MKINITCPIO_CONF.tmp" && mv -f "$MKINITCPIO_CONF.tmp" "$MKINITCPIO_CONF"
 }
 
 # Cài đặt dịch vụ lời chào theo buổi + Plymouth cho Arch Linux
@@ -156,7 +189,7 @@ effects_install_arch() {
         cat > "$GREET_BIN" <<EOF
 #!/bin/sh
 # Chọn ảnh lời chào cho lần mở máy tới. Gọi lúc bật máy (start) và lúc tắt máy (stop).
-D=${REFIND_THEME_DIR}
+        D="$REFIND_THEME_DIR"
 h=\$(date +%H); h=\${h#0}
 p=
 if [ "\$1" = stop ] && { [ "\$h" -ge 22 ] || [ "\$h" -lt 5 ]; }; then p=sang; fi
@@ -165,7 +198,7 @@ if [ -z "\$p" ]; then
     elif [ "\$h" -ge 11 ] && [ "\$h" -lt 18 ]; then p=chieu
     else p=toi; fi
 fi
-src=\$D/banners/\$p.${ext}
+src="\$D/banners/\$p.${ext}"
 [ -f "\$src" ] || exit 0
 cmp -s "\$src" "\$D/banner.${ext}" && exit 0
 cp "\$src" "\$D/banner.${ext}.tmp" && mv -f "\$D/banner.${ext}.tmp" "\$D/banner.${ext}"
@@ -196,17 +229,16 @@ EOF
     rm -rf "$PLYMOUTH_ARCH_DIR"; mkdir -p "$PLYMOUTH_ARCH_DIR"
     cp "$pa"/* "$PLYMOUTH_ARCH_DIR/"
 
-    if ! grep -qE '^HOOKS=.*\bplymouth\b' "$MKINITCPIO_CONF"; then
-        sed -i -E '/^HOOKS=/ s/\bsystemd\b/systemd plymouth/' "$MKINITCPIO_CONF"
-    fi
+    _mkinitcpio_add_plymouth
     plymouth-set-default-theme triboot
     effects_rebuild_initramfs
 
     # 3. Thêm tham số "splash" vào kernel Arch
     refind_set_splash add
-    if [ -f /etc/default/grub ] && ! grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*\bsplash\b' /etc/default/grub; then
-        [ -f "$BK_EFFECTS/grub" ] || cp -a /etc/default/grub "$BK_EFFECTS/grub"
-        sed -i -E 's/^(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*)"/\1 splash"/' /etc/default/grub
+    local grub_file=${GRUB_DEFAULT_FILE:-/etc/default/grub}
+    if [ -f "$grub_file" ] && ! grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*\bsplash\b' "$grub_file"; then
+        [ -f "$BK_EFFECTS/grub" ] || cp -a "$grub_file" "$BK_EFFECTS/grub"
+        sed -i -E 's/^(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*)"/\1 splash"/' "$grub_file"
         update_grub_cfg >/dev/null
     fi
     log_ok "Đã cập nhật Plymouth cho Arch Linux (hỗ trợ cả lời chào bật máy & lời tạm biệt tắt máy)."
@@ -298,10 +330,11 @@ effects_build_ubuntu_kafka() {
 #   - 30_os-prober thấy HĐH khác thì ép timeout 10s → GRUB_DISABLE_OS_PROBER=true
 #     (menu chính đã liệt kê Windows/Arch). Vẫn giữ Shift/Esc lúc bật để mở menu khi cần cứu hộ.
 _ubuntu_hide_grub_menu() {
-    set_grub_opt GRUB_TIMEOUT_STYLE hidden
-    set_grub_opt GRUB_TIMEOUT 0
-    set_grub_opt GRUB_RECORDFAIL_TIMEOUT 0
-    set_grub_opt GRUB_DISABLE_OS_PROBER true
+    local grub_file=${GRUB_DEFAULT_FILE:-/etc/default/grub}
+    set_grub_opt GRUB_TIMEOUT_STYLE hidden "$grub_file"
+    set_grub_opt GRUB_TIMEOUT 0 "$grub_file"
+    set_grub_opt GRUB_RECORDFAIL_TIMEOUT 0 "$grub_file"
+    set_grub_opt GRUB_DISABLE_OS_PROBER true "$grub_file"
     log_ok "Ẩn menu GRUB của Ubuntu (giữ Shift/Esc lúc bật để mở khi cần)."
 }
 
@@ -351,7 +384,7 @@ effects_install_ubuntu() {
     done
 
     mkdir -p "$BK_UBUNTU"
-    [ -f "$BK_UBUNTU/grub" ] || cp -a /etc/default/grub "$BK_UBUNTU/grub"
+    [ -f "$BK_UBUNTU/grub" ] || cp -a "${GRUB_DEFAULT_FILE:-/etc/default/grub}" "$BK_UBUNTU/grub"
 
     rm -rf "$PLYMOUTH_UBUNTU_DIR"
     mkdir -p "$PLYMOUTH_UBUNTU_DIR"
@@ -366,10 +399,10 @@ effects_install_ubuntu() {
     fi
 
     # "quiet splash" là điều kiện để Plymouth hiện cả lúc bật lẫn lúc tắt máy
-    local opt
+    local opt grub_file=${GRUB_DEFAULT_FILE:-/etc/default/grub}
     for opt in quiet splash; do
-        if ! grep -qE "^GRUB_CMDLINE_LINUX_DEFAULT=.*\\b$opt\\b" /etc/default/grub; then
-            sed -i -E "s/^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*)\"/\\1 $opt\"/" /etc/default/grub
+        if ! grep -qE "^GRUB_CMDLINE_LINUX_DEFAULT=.*\\b$opt\\b" "$grub_file"; then
+            sed -i -E "s/^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*)\"/\\1 $opt\"/" "$grub_file"
         fi
     done
     [ "$UBUNTU_HIDE_GRUB" = 1 ] && _ubuntu_hide_grub_menu
@@ -393,7 +426,8 @@ effects_undo_ubuntu() {
         rm -f /etc/initramfs-tools/conf.d/splash "$BK_UBUNTU/created-splash-conf"
     fi
     if [ -f "$BK_UBUNTU/grub" ]; then
-        cp -a "$BK_UBUNTU/grub" /etc/default/grub   # trả lại cả menu GRUB, os-prober, splash như cũ
+        grub_restore_cmdline_words "$BK_UBUNTU/grub" quiet splash
+        grub_restore_keys "$BK_UBUNTU/grub" GRUB_TIMEOUT_STYLE GRUB_TIMEOUT GRUB_RECORDFAIL_TIMEOUT GRUB_DISABLE_OS_PROBER
         update-grub
     fi
     update-initramfs -u
@@ -409,10 +443,13 @@ effects_undo_arch() {
         rm -rf "$REFIND_THEME_DIR/banners"
         refind_set_splash remove
         if [ -f "$BK_EFFECTS/grub" ]; then
-            cp -a "$BK_EFFECTS/grub" /etc/default/grub
+            grub_restore_cmdline_words "$BK_EFFECTS/grub" splash
             update_grub_cfg >/dev/null
         fi
-        cp -a "$BK_EFFECTS/mkinitcpio.conf" "$MKINITCPIO_CONF"
+        if [ -f "$MKINITCPIO_CONF" ]; then
+            grub_snapshot "$MKINITCPIO_CONF"
+            _mkinitcpio_remove_plymouth
+        fi
         if [ -s "$BK_EFFECTS/plymouth-theme" ]; then
             plymouth-set-default-theme "$(cat "$BK_EFFECTS/plymouth-theme")" || true
         fi

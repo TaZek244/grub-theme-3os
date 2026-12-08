@@ -4,6 +4,93 @@
 # Gồm: cài đặt theme GRUB, tạo các mục boot 3 OS, ẩn mục thừa, tối ưu fast-boot
 # ==============================================================================
 
+# Chụp bản hiện tại của file trước khi hoàn tác (mỗi file một lần mỗi lượt chạy, chung một thư mục)
+grub_snapshot() {
+    : "${TRIBOOT_SNAPSHOT_DIR:=/root/triboot-undo-snapshots/$(date +%Y%m%d-%H%M%S)-$$}"
+    local file snapshot_dir=$TRIBOOT_SNAPSHOT_DIR
+    local done=" ${GRUB_SNAPSHOT_FILES:-} "
+
+    for file in "$@"; do
+        [ -f "$file" ] || continue
+        case "$done" in
+            *" $file "*) continue ;;
+        esac
+        mkdir -p "$snapshot_dir"
+        cp -a "$file" "$snapshot_dir/$(basename "$file")"
+        GRUB_SNAPSHOT_FILES="${GRUB_SNAPSHOT_FILES:-} $file"
+        done=" $GRUB_SNAPSHOT_FILES "
+        log_info "Đã chụp snapshot trước hoàn tác: $snapshot_dir/$(basename "$file")"
+    done
+}
+
+# Khôi phục riêng các khóa GRUB, giữ nguyên mọi dòng cấu hình khác của người dùng.
+grub_restore_keys() {
+    local backup=$1 key target=${GRUB_DEFAULT_FILE:-/etc/default/grub} tmp backup_line
+    shift
+    [ -f "$backup" ] && [ -f "$target" ] || return 0
+    grub_snapshot "$target"
+
+    for key in "$@"; do
+        backup_line=$(awk -v key="$key" '$0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "=" { line = $0 } END { if (line != "") print line }' "$backup")
+        tmp=$(mktemp)
+        if [ -n "$backup_line" ]; then
+            REPLACEMENT=$backup_line awk -v key="$key" '
+                BEGIN { replacement = ENVIRON["REPLACEMENT"] }
+                $0 ~ "^[[:space:]]*#?[[:space:]]*(export[[:space:]]+)?" key "=" {
+                    if (!done) print replacement   # dòng trùng phía sau bị bỏ, không thì nó vẫn thắng khi grub-mkconfig đọc
+                    done = 1
+                    next
+                }
+                { print }
+                END { if (!done) print replacement }
+            ' "$target" > "$tmp"
+        else
+            awk -v key="$key" '
+                $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "=" {
+                    sub(/^[[:space:]]*/, "")
+                    print "#" $0
+                    next
+                }
+                { print }
+            ' "$target" > "$tmp"
+        fi
+        cat "$tmp" >"$target" && rm -f "$tmp"   # ghi đè nội dung: giữ quyền/chủ của file gốc
+    done
+}
+
+# Xóa các từ kernel mà lần cài đặt đã thêm, không thay thế cả dòng cmdline.
+grub_restore_cmdline_words() {
+    local backup=$1 key=GRUB_CMDLINE_LINUX_DEFAULT target=${GRUB_DEFAULT_FILE:-/etc/default/grub}
+    local old_value tmp remove=()
+    shift
+    [ -f "$backup" ] && [ -f "$target" ] || return 0
+    # Giá trị cũ (bỏ export/dấu nháy) → từ nào đã có từ trước thì KHÔNG xoá
+    old_value=$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?${key}=[\"']?([^\"']*)[\"']?.*/\\2/p" "$backup" | tail -n 1)
+    local word
+    for word in "$@"; do
+        [[ " $old_value " == *" $word "* ]] || remove+=("$word")
+    done
+    [ "${#remove[@]}" -gt 0 ] || return 0
+    grub_snapshot "$target"
+    tmp=$(mktemp)
+    # Chỉ dòng KEY= (đang bật); tách theo dấu cách, bỏ đúng từ khớp nguyên văn, giữ dấu nháy và các dòng khác
+    awk -v key="$key" -v words="${remove[*]}" '
+        BEGIN { n = split(words, w, " "); for (i = 1; i <= n; i++) drop[w[i]] = 1 }
+        $0 ~ "^[[:space:]]*(export[[:space:]]+)?" key "=" {
+            eq = index($0, "="); head = substr($0, 1, eq); val = substr($0, eq + 1)
+            q = substr(val, 1, 1)
+            if (q == "\"" || q == "'\''") { tail = val; sub(/^.[^"'\'']*/, "", tail); val = substr(val, 2); sub(/["'\''].*$/, "", val) }
+            else { q = ""; tail = "" }
+            out = ""; m = split(val, parts, /[[:space:]]+/)
+            for (i = 1; i <= m; i++) if (parts[i] != "" && !(parts[i] in drop)) out = out (out == "" ? "" : " ") parts[i]
+            print head q out tail
+            next
+        }
+        { print }
+    ' "$target" >"$tmp"
+    cat "$tmp" >"$target" && rm -f "$tmp"   # ghi đè nội dung: giữ quyền/chủ của file gốc
+}
+
 # Sinh file /etc/grub.d/11_triboot từ cấu hình UUID trong lib/config.sh
 grub_write_11_triboot() {
     cat > /etc/grub.d/11_triboot <<EOF
@@ -80,7 +167,7 @@ exec tail -n +3 \$0
 # Lỗi thì GRUB tự rơi xuống mục 1 (Arch Linux).
 set fallback=1
 
-menuentry 'Triboot' --class triboot {
+menuentry 'Triboot' --class triboot --class efi {
     insmod part_gpt
     insmod fat
     insmod chain
@@ -97,7 +184,7 @@ exec tail -n +3 \$0
 # Lỗi thì GRUB tự rơi xuống mục 1 (Arch Linux).
 set fallback=1
 
-menuentry 'KAFKA.SYS' --class kafka {
+menuentry 'KAFKA.SYS' --class kafka --class efi {
     insmod part_gpt
     insmod fat
     insmod chain
@@ -113,7 +200,7 @@ exec tail -n +3 \$0
 # Mục đầu tiên: mở menu ngang rEFInd. Lỗi thì GRUB tự rơi xuống mục 1 (Arch Linux).
 set fallback=1
 
-menuentry 'Triboot' --class triboot {
+menuentry 'Triboot' --class triboot --class efi {
     insmod part_gpt
     insmod fat
     insmod chain
@@ -131,9 +218,9 @@ grub_backup_init() {
         rm -rf "$BK_GRUB"; mkdir -p "$BK_GRUB"
         [ -f /etc/grub.d/11_triboot ] && cp -a /etc/grub.d/11_triboot "$BK_GRUB/11_triboot"
         [ -d "$GRUB_THEME_DIR" ] && cp -a "$GRUB_THEME_DIR" "$BK_GRUB/theme"
-        cp -a /etc/default/grub     "$BK_GRUB/grub"
-        cp -a /etc/grub.d/40_custom "$BK_GRUB/40_custom"
-        cp -a /boot/grub/grub.cfg   "$BK_GRUB/grub.cfg"
+        [ -f "${GRUB_DEFAULT_FILE:-/etc/default/grub}" ] && cp -a "${GRUB_DEFAULT_FILE:-/etc/default/grub}" "$BK_GRUB/grub"
+        [ -f /etc/grub.d/40_custom ] && cp -a /etc/grub.d/40_custom "$BK_GRUB/40_custom"
+        [ -f /boot/grub/grub.cfg ] && cp -a /boot/grub/grub.cfg "$BK_GRUB/grub.cfg"
         touch "$BK_GRUB/.done"
     fi
 }
@@ -146,6 +233,8 @@ grub_install_base() {
     rm -rf "$GRUB_THEME_DIR"
     mkdir -p "$GRUB_THEME_DIR"
     [ -f "$ROOT_DIR/$GRUB_THEME_NAME/theme.txt" ] || die "Không có theme $ROOT_DIR/$GRUB_THEME_NAME/theme.txt"
+    [ -f "$ROOT_DIR/$GRUB_THEME_NAME/background.png" ] || die "Thiếu background.png trong theme $ROOT_DIR/$GRUB_THEME_NAME"
+    compgen -G "$ROOT_DIR/$GRUB_THEME_NAME/*.pf2" >/dev/null || die "Thiếu font .pf2 trong theme $ROOT_DIR/$GRUB_THEME_NAME"
     cp -r "$ROOT_DIR/$GRUB_THEME_NAME/." "$GRUB_THEME_DIR/"
     rm -f "$GRUB_THEME_DIR"/.asset-*
 
@@ -153,11 +242,12 @@ grub_install_base() {
     grub_write_40_custom
     kafka_grub_hook           # hiệu ứng xuất hiện của theme kafka (theme khác: gỡ)
 
-    set_grub_opt GRUB_THEME         "\"$GRUB_THEME_DIR/theme.txt\""
-    set_grub_opt GRUB_GFXMODE       "${RESOLUTION},auto"
-    set_grub_opt GRUB_TIMEOUT       "$MENU_TIMEOUT"
-    set_grub_opt GRUB_TIMEOUT_STYLE "menu"
-    sed -i -E 's|^\s*GRUB_TERMINAL_OUTPUT=.*|#&|' /etc/default/grub
+    local grub_file=${GRUB_DEFAULT_FILE:-/etc/default/grub}
+    set_grub_opt GRUB_THEME         "\"$GRUB_THEME_DIR/theme.txt\"" "$grub_file"
+    set_grub_opt GRUB_GFXMODE       "${RESOLUTION},auto" "$grub_file"
+    set_grub_opt GRUB_TIMEOUT       "$MENU_TIMEOUT" "$grub_file"
+    set_grub_opt GRUB_TIMEOUT_STYLE "menu" "$grub_file"
+    sed -i -E 's|^\s*GRUB_TERMINAL_OUTPUT=.*|#&|' "$grub_file"
 
     update_grub_cfg
     log_ok "Đã cài đặt GRUB theme và mục boot."
@@ -171,7 +261,7 @@ grub_hide_extra_entries() {
 
     if [ ! -f "$BK_FIXMENU/.done" ]; then
         rm -rf "$BK_FIXMENU"; mkdir -p "$BK_FIXMENU"
-        cp -a /etc/default/grub "$BK_FIXMENU/grub"
+        cp -a "${GRUB_DEFAULT_FILE:-/etc/default/grub}" "$BK_FIXMENU/grub"
         [ -f /etc/grub.d/11_triboot ] && cp -a /etc/grub.d/11_triboot "$BK_FIXMENU/11_triboot"
         touch "$BK_FIXMENU/.done"
     fi
@@ -193,12 +283,13 @@ Target = grub
 [Action]
 Description = Triboot: ẩn mục thừa trong GRUB
 When = PostTransaction
-Exec = /bin/sh -c 'cd /etc/grub.d && chmod -x $GRUB_HIDE_SCRIPTS && grub-mkconfig -o /boot/grub/grub.cfg'
+Exec = /bin/sh -c 'cd /etc/grub.d && for f in $GRUB_HIDE_SCRIPTS; do [ -f "\$f" ] && chmod -x "\$f"; done; grub-mkconfig -o /boot/grub/grub.cfg.new && grub-script-check /boot/grub/grub.cfg.new && mv -f /boot/grub/grub.cfg.new /boot/grub/grub.cfg'
 EOF
 
-    set_grub_opt GRUB_DEFAULT       "0"
-    set_grub_opt GRUB_TIMEOUT       "1"
-    set_grub_opt GRUB_TIMEOUT_STYLE "hidden"
+    local grub_file=${GRUB_DEFAULT_FILE:-/etc/default/grub}
+    set_grub_opt GRUB_DEFAULT       "0" "$grub_file"
+    set_grub_opt GRUB_TIMEOUT       "1" "$grub_file"
+    set_grub_opt GRUB_TIMEOUT_STYLE "hidden" "$grub_file"
 
     update_grub_cfg
     log_ok "Đã ẩn mục thừa GRUB và trỏ mặc định vào menu $target."
@@ -207,10 +298,11 @@ EOF
 # Tối ưu GRUB trung gian: tắt theme/font/gfxterm, không chờ (GRUB_TIMEOUT=0)
 grub_enable_fastboot() {
     log_info "Tối ưu GRUB trung gian (chế độ chữ, không chờ, không nạp theme)..."
-    set_grub_opt GRUB_TIMEOUT         "0"
-    set_grub_opt GRUB_TIMEOUT_STYLE   "hidden"
-    set_grub_opt GRUB_TERMINAL_OUTPUT "console"
-    sed -i -E 's|^\s*(GRUB_THEME=.*)|#\1|; s|^\s*(GRUB_GFXMODE=.*)|#\1|' /etc/default/grub
+    local grub_file=${GRUB_DEFAULT_FILE:-/etc/default/grub}
+    set_grub_opt GRUB_TIMEOUT         "0" "$grub_file"
+    set_grub_opt GRUB_TIMEOUT_STYLE   "hidden" "$grub_file"
+    set_grub_opt GRUB_TERMINAL_OUTPUT "console" "$grub_file"
+    sed -i -E 's|^\s*(GRUB_THEME=.*)|#\1|; s|^\s*(GRUB_GFXMODE=.*)|#\1|' "$grub_file"
 
     update_grub_cfg
     if grep -qE '^\s*(set theme=|loadfont|terminal_output gfxterm)' /boot/grub/grub.cfg; then
@@ -223,24 +315,30 @@ grub_enable_fastboot() {
 # Hoàn tác cấu hình GRUB
 grub_undo_fixmenu() {
     if [ -f "$BK_FIXMENU/.done" ]; then
-        cp -a "$BK_FIXMENU/grub" /etc/default/grub
-        [ -f "$BK_FIXMENU/11_triboot" ] && cp -a "$BK_FIXMENU/11_triboot" /etc/grub.d/11_triboot
+        grub_restore_keys "$BK_FIXMENU/grub" GRUB_DEFAULT GRUB_TIMEOUT GRUB_TIMEOUT_STYLE
+        grub_snapshot /etc/grub.d/11_triboot
+        if [ -f "$BK_FIXMENU/11_triboot" ]; then cp -a "$BK_FIXMENU/11_triboot" /etc/grub.d/11_triboot; else rm -f /etc/grub.d/11_triboot; fi
         rm -f /etc/grub.d/09_refind /etc/grub.d/09_triboot "$GRUB_HOOK_FILE"
         for f in $GRUB_HIDE_SCRIPTS; do [ -f "/etc/grub.d/$f" ] && chmod +x "/etc/grub.d/$f"; done
         update_grub_cfg
         log_ok "Đã khôi phục menu GRUB từ $BK_FIXMENU."
+    else
+        log_warn "Không có bản sao lưu $BK_FIXMENU (chưa cài bước này hoặc bản sao lưu đã mất) — bỏ qua"
     fi
 }
 
 grub_undo_base() {
     if [ -f "$BK_GRUB/.done" ]; then
-        cp -a "$BK_GRUB/grub"      /etc/default/grub
-        cp -a "$BK_GRUB/40_custom" /etc/grub.d/40_custom
+        grub_restore_keys "$BK_GRUB/grub" GRUB_THEME GRUB_GFXMODE GRUB_TIMEOUT GRUB_TIMEOUT_STYLE GRUB_TERMINAL_OUTPUT
+        grub_snapshot /etc/grub.d/40_custom /etc/grub.d/11_triboot
+        if [ -f "$BK_GRUB/40_custom" ]; then cp -a "$BK_GRUB/40_custom" /etc/grub.d/40_custom; else log_warn "Thiếu $BK_GRUB/40_custom — giữ 40_custom hiện tại"; fi
         if [ -f "$BK_GRUB/11_triboot" ]; then cp -a "$BK_GRUB/11_triboot" /etc/grub.d/11_triboot; else rm -f /etc/grub.d/11_triboot; fi
         rm -rf "$GRUB_THEME_DIR"
         rm -f /etc/grub.d/05_kafka_intro
         [ -d "$BK_GRUB/theme" ] && cp -a "$BK_GRUB/theme" "$GRUB_THEME_DIR"
-        cp -a "$BK_GRUB/grub.cfg"  /boot/grub/grub.cfg
+        update_grub_cfg
         log_ok "Đã khôi phục cấu hình GRUB gốc từ $BK_GRUB."
+    else
+        log_warn "Không có bản sao lưu $BK_GRUB (chưa cài bước này hoặc bản sao lưu đã mất) — bỏ qua"
     fi
 }

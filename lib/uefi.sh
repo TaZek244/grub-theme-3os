@@ -116,9 +116,9 @@ uefi_build_binary() {
 
 uefi_install() {
     local udir="$ROOT_DIR/uefi-menu"
-    [ -f "$udir/out/triboot.efi" ] || run_as_user uefi_build_binary
-    [ "$(ls "$udir/build/assets"/*.tbi 2>/dev/null | wc -l)" -ge 51 ] || run_as_user uefi_build_assets "$USER_NAME"
-    [ "$(findmnt -no UUID "$ARCH_ESP_MNT")" = "$ARCH_ESP_UUID" ] || die "$ARCH_ESP_MNT không phải ESP $ARCH_ESP_UUID"
+    [ -f "$udir/out/triboot.efi" ] || run_lib_as_user config common uefi -- uefi_build_binary
+    [ "$(ls "$udir/build/assets"/*.tbi 2>/dev/null | wc -l)" -ge 51 ] || run_lib_as_user config common uefi -- uefi_build_assets "$USER_NAME"
+    _same_id "$(findmnt -no UUID "$ARCH_ESP_MNT")" "$ARCH_ESP_UUID" || die "$ARCH_ESP_MNT không phải ESP $ARCH_ESP_UUID"
 
     log_info "Cài đặt UEFI menu vào $UEFI_MENU_DEST..."
     rm -rf "$UEFI_MENU_DEST.new"
@@ -137,7 +137,9 @@ uefi_install() {
 uefi_undo() {
     rm -f /etc/grub.d/09_triboot
     rm -rf "$UEFI_MENU_DEST"
-    if [ -f "$REFIND_DIR/refind_x64.efi" ]; then
+    if [ -f "$KAFKA_LINE_DEST/kafka.efi" ]; then
+        grub_set_chainloader kafka-line
+    elif [ -f "$REFIND_DIR/refind_x64.efi" ]; then
         grub_set_chainloader refind
     fi
     update_grub_cfg
@@ -170,9 +172,9 @@ kafka_line_install() {
     local assets="$udir/build-kafka/assets"
     if [ ! -f "$udir/out/kafka.efi" ] || [ "$(ls "$assets"/*.tbi 2>/dev/null | wc -l)" -lt 49 ]; then
         # run_as_user chạy qua sudo -u nên không gọi thẳng được hàm bash: nạp lại thư viện trong bash -c
-        run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; KAFKA_DESKTOP_DIR='$KAFKA_DESKTOP_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/uefi.sh'; kafka_line_build"
+        run_lib_as_user config common uefi -- kafka_line_build
     fi
-    [ "$(findmnt -no UUID "$ARCH_ESP_MNT")" = "$ARCH_ESP_UUID" ] || die "$ARCH_ESP_MNT không phải ESP $ARCH_ESP_UUID"
+    _same_id "$(findmnt -no UUID "$ARCH_ESP_MNT")" "$ARCH_ESP_UUID" || die "$ARCH_ESP_MNT không phải ESP $ARCH_ESP_UUID"
 
     log_info "Cài đặt menu tuyến tàu ngang KAFKA.SYS vào $KAFKA_LINE_DEST..."
     rm -rf "$KAFKA_LINE_DEST.new"

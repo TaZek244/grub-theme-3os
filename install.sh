@@ -42,7 +42,7 @@ Chế độ chạy (mặc định không tham số = cập nhật lời chào/t�
 Tùy chọn kèm theo:
   --theme triboot|kafka  Theme GRUB dọc dùng cho --grub / --all (mặc định: "$GRUB_THEME_NAME")
   --name "Tên"         Đặt tên hiển thị trên lời chào & tạm biệt (mặc định trong lib/config.sh: "$USER_NAME")
-  --undo               Hoàn tác về cấu hình trước đó (có thể kết hợp: --undo, --refind --undo, --uefi --undo, --kafka-line --undo, --ubuntu --undo)
+  --undo               Hoàn tác (dùng với --effects, --refind, --uefi, --grub, --kafka, --kafka-line, --fast-boot, --ubuntu; hoặc --undo trần)
   -h, --help           Hiện hướng dẫn này
 EOF
 }
@@ -85,6 +85,13 @@ done
 if is_ubuntu && { [ "$ACTION" = default ] || [ "$ACTION" = effects ]; }; then
     ACTION=ubuntu
 fi
+[ "$ACTION" = all ] && case "$BOOT_MODE" in refind|uefi|grub) ;; *) die "BOOT_MODE phải là refind, uefi hoặc grub khi dùng --all (đang là: $BOOT_MODE)" ;; esac
+if is_ubuntu; then
+    case "$ACTION" in
+        assets|kafka-assets|kafka-preview|kafka-line-build|help|ubuntu) ;;
+        *) die "Trong Ubuntu chỉ dùng --ubuntu; các chế độ build không đụng hệ thống là --assets, --kafka-assets, --kafka-preview hoặc --kafka-line-build" ;;
+    esac
+fi
 GRUB_THEME_DIR="/boot/grub/themes/$GRUB_THEME_NAME"
 
 # Theme KAFKA.SYS: sinh ảnh / xem trước không cần sudo
@@ -113,15 +120,31 @@ fi
 
 require_root "$@"
 
+# Kiểm UUID trước mọi thao tác ghi. "strict" = thao tác sinh mục boot cho cả Windows/Ubuntu (11_triboot):
+# thiếu phân vùng của hệ nào cũng dừng. Gỡ hiệu ứng / fast-boot không đụng UUID nên không cần.
+case "$UNDO:$ACTION" in
+    1:ubuntu|1:effects|1:fast-boot|0:fast-boot) ;;
+    1:*) check_partitions warn ;;   # hoàn tác là đường cứu: chỉ cảnh báo, không chặn
+    0:all|0:grub|0:refind|0:uefi|0:kafka-line) check_partitions strict ;;
+    0:kafka) if [ "$BOOT_MODE" = grub ]; then check_partitions strict; fi ;;
+    *) check_partitions ;;
+esac
+
 # Xử lý hoàn tác (--undo)
 if [ "$UNDO" -eq 1 ]; then
     case "$ACTION" in
         ubuntu)    effects_undo_ubuntu ;;
         fast-boot) refind_undo_fastboot ;;
         effects)   effects_undo_arch ;;
-        uefi)      uefi_undo; grub_undo_fixmenu ;;
-        kafka-line) kafka_line_undo; grub_undo_fixmenu ;;
-        refind)    refind_undo; grub_undo_fixmenu ;;
+        # Gỡ một menu ngang mà vẫn còn menu khác (kafka.efi → triboot.efi → rEFInd) thì *_undo đã trỏ GRUB sang đó:
+        # KHÔNG hoàn tác ẩn-mục-GRUB nữa (grub_undo_fixmenu xoá luôn mục chuyển tiếp vừa đặt → rơi về menu GRUB dọc).
+        uefi)      uefi_undo; grub_has_chainloader || grub_undo_fixmenu ;;
+        kafka-line) kafka_line_undo; grub_has_chainloader || grub_undo_fixmenu ;;
+        refind)
+            refind_undo
+            rm -f /etc/grub.d/09_refind   # trỏ vào rEFInd vừa gỡ
+            if grub_has_chainloader; then update_grub_cfg; else grub_undo_fixmenu; fi
+            ;;
         grub)      grub_undo_base ;;
         kafka)     rm -rf /boot/grub/themes/kafka; GRUB_THEME_DIR="/boot/grub/themes/triboot"; grub_undo_base ;;
         *)
@@ -130,6 +153,10 @@ if [ "$UNDO" -eq 1 ]; then
             effects_undo_arch
             grub_undo_fixmenu
             grub_undo_base
+            # --undo trần không gỡ menu ngang trên ESP / mục firmware (gỡ riêng bằng --refind/--uefi/--kafka-line --undo)
+            if [ -d "$REFIND_DIR" ] || [ -d "$UEFI_MENU_DEST" ] || [ -d "$KAFKA_LINE_DEST" ]; then
+                log_warn "Menu ngang vẫn còn trên ESP (rEFInd/triboot.efi/kafka.efi). Nếu firmware vẫn vào rEFInd: sudo ./install.sh --refind --undo"
+            fi
             ;;
     esac
     exit 0
@@ -138,7 +165,7 @@ fi
 # Xử lý cài đặt / cập nhật theo chế độ
 case "$ACTION" in
     default|effects)
-        run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; KAFKA_DESKTOP_DIR='$KAFKA_DESKTOP_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/effects.sh'; effects_build_assets '$USER_NAME'"
+        run_lib_as_user config common effects -- effects_build_assets "$USER_NAME"
         effects_install_arch
         if [ "$ACTION" = "default" ] && [ "${FAST_BOOT:-1}" -eq 1 ] && [ -f "$REFIND_CONF" ]; then
             refind_enable_fastboot
@@ -148,11 +175,12 @@ case "$ACTION" in
         ;;
 
     all)
-        [ "$GRUB_THEME_NAME" = "kafka" ] && run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; KAFKA_DESKTOP_DIR='$KAFKA_DESKTOP_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/kafka.sh'; kafka_build_assets '$USER_NAME'"
+        [ "$GRUB_THEME_NAME" = "kafka" ] && run_lib_as_user config common kafka -- kafka_build_assets "$USER_NAME"
         grub_install_base
-        run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; KAFKA_DESKTOP_DIR='$KAFKA_DESKTOP_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/effects.sh'; effects_build_assets '$USER_NAME'"
+        run_lib_as_user config common effects -- effects_build_assets "$USER_NAME"
         if [ "$BOOT_MODE" = "uefi" ]; then
-            run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/uefi.sh'; uefi_build_assets '$USER_NAME'; uefi_build_binary"
+            run_lib_as_user config common uefi -- uefi_build_assets "$USER_NAME"
+            run_lib_as_user config common uefi -- uefi_build_binary
             uefi_install
         elif [ "$BOOT_MODE" = "refind" ]; then
             refind_install
@@ -174,24 +202,28 @@ case "$ACTION" in
         ;;
 
     uefi)
-        run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/uefi.sh'; uefi_build_assets '$USER_NAME'; uefi_build_binary"
+        run_lib_as_user config common uefi -- uefi_build_assets "$USER_NAME"
+        run_lib_as_user config common uefi -- uefi_build_binary
         uefi_install
         print_grub_entries
         ;;
 
     kafka-line)
-        run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; KAFKA_DESKTOP_DIR='$KAFKA_DESKTOP_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/grub.sh'; source '$ROOT_DIR/lib/uefi.sh'; kafka_line_build"
+        run_lib_as_user config common grub uefi -- kafka_line_build
         kafka_line_install
         print_grub_entries
         ;;
 
     grub)
+        if [ "$GRUB_THEME_NAME" = kafka ]; then
+            run_lib_as_user config common kafka -- kafka_build_assets "$USER_NAME"
+        fi
         grub_install_base
         print_grub_entries
         ;;
 
     kafka)
-        run_as_user bash -c "ROOT_DIR='$ROOT_DIR'; KAFKA_DESKTOP_DIR='$KAFKA_DESKTOP_DIR'; source '$ROOT_DIR/lib/config.sh'; source '$ROOT_DIR/lib/common.sh'; source '$ROOT_DIR/lib/kafka.sh'; kafka_build_assets '$USER_NAME'"
+        run_lib_as_user config common kafka -- kafka_build_assets "$USER_NAME"
         if [ "$BOOT_MODE" = "grub" ]; then
             grub_install_base
             print_grub_entries

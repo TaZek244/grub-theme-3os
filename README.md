@@ -89,6 +89,16 @@ What `--ubuntu` does:
 | `sudo ./install.sh --kafka` | Yes | Build and install `KAFKA.SYS // DEPARTURES` GRUB theme (activates in `/etc/default/grub` only when `BOOT_MODE="grub"`). |
 | `sudo ./install.sh --fast-boot` | Yes | Convert rEFInd banners to uncompressed BMP and hide intermediate GRUB menu. |
 | `sudo ./install.sh --ubuntu` | Yes | Install Plymouth theme and hide secondary GRUB menu inside Ubuntu. |
+| `sudo ./install.sh --name "Tên"` | With another mode | Set the greeting/farewell display name. |
+| `./install.sh -h` / `--help` | No | Show all modes and options. |
+| `sudo ./install.sh --effects --undo` | Yes | Remove Arch greeting/Plymouth changes while preserving later user edits. |
+| `sudo ./install.sh --refind --undo` | Yes | Remove the rEFInd installation and fast-boot changes. |
+| `sudo ./install.sh --uefi --undo` | Yes | Remove `triboot.efi` and restore the remaining menu chain. |
+| `sudo ./install.sh --kafka-line --undo` | Yes | Remove `kafka.efi` and restore the remaining menu chain. |
+| `sudo ./install.sh --grub --undo` | Yes | Undo GRUB theme/settings changes. |
+| `sudo ./install.sh --kafka --undo` | Yes | Remove the Kafka GRUB theme and intro hook. |
+| `sudo ./install.sh --fast-boot --undo` | Yes | Undo fast-boot GRUB/rEFInd changes. |
+| `sudo ./install.sh --undo` | Yes | Undo Arch effects, fast-boot, and GRUB changes; horizontal ESP menus remain. |
 | `./install.sh --assets` | No | Generate PNG/TBI assets for `effects/` and `uefi-menu/build/` only. |
 | `./install.sh --kafka-assets` | No | Generate `KAFKA.SYS` GRUB images, intro frames, `theme.txt`, icons, and `.pf2` fonts in `kafka/`. |
 | `./install.sh --kafka-preview` | No | Boot real GRUB in QEMU/OVMF and capture `preview-kafka.png` and `preview-kafka-intro.gif`. |
@@ -104,6 +114,8 @@ What `--ubuntu` does:
 
 > [!WARNING]
 > Before installing on a new machine, inspect your partition UUIDs and PARTUUIDs with `lsblk -f` or `blkid` and update [`lib/config.sh`](lib/config.sh). If you use `refind`, `triboot.efi`, or `kafka.efi`, also update the hardcoded GPT partition GUIDs and root UUIDs in [`refind/refind.conf`](refind/refind.conf), [`uefi-menu/src/triboot.c`](uefi-menu/src/triboot.c), and [`uefi-menu/src/kafka.c`](uefi-menu/src/kafka.c).
+
+Every command that writes to the boot chain first checks these values against the running machine (ESP mount UUID/PARTUUID, root UUID, and that the Windows/Ubuntu partitions exist) and stops without writing anything if they don't match, printing `lsblk` to help you fix `lib/config.sh`. Undo commands only warn. If you are sure the values are right, `TRIBOOT_SKIP_UUID_CHECK=1` skips the check.
 
 Key settings in [`lib/config.sh`](lib/config.sh):
 
@@ -124,15 +136,15 @@ Key settings in [`lib/config.sh`](lib/config.sh):
 
 ## Uninstall
 
-Every modification backs up original files under `/root/*-backup`. Restore full or component configurations with `--undo`:
+Every modification backs up original files under `/root/*-backup`. Undo restores only the settings each step changed (e.g. `GRUB_TIMEOUT`, `GRUB_THEME`, the `splash` word it added to the kernel command line) and regenerates `grub.cfg`, so edits you made after installing are kept. The current files are copied to `/root/triboot-undo-snapshots/<time>/` before each undo. Restore full or component configurations with `--undo`:
 
 ```bash
-sudo ./install.sh --undo               # Undo fast-boot, effects, and GRUB changes on Arch
+sudo ./install.sh --undo               # Undo fast-boot, effects, and GRUB changes on Arch (horizontal menus on the ESP stay: remove with --refind/--uefi/--kafka-line --undo)
 sudo ./install.sh --refind --undo      # Remove rEFInd boot entry and restore previous rEFInd/GRUB
 sudo ./install.sh --uefi --undo        # Remove triboot.efi and fall back to rEFInd/GRUB
 sudo ./install.sh --kafka-line --undo  # Remove kafka.efi and fall back to triboot.efi or rEFInd
 sudo ./install.sh --kafka --undo       # Remove kafka GRUB theme and /etc/grub.d/05_kafka_intro
-sudo ./install.sh --grub --undo        # Restore original /etc/default/grub and grub.cfg
+sudo ./install.sh --grub --undo        # Restore the GRUB theme/timeout settings and regenerate grub.cfg
 sudo ./install.sh --effects --undo     # Remove greeting service and restore Arch Plymouth/mkinitcpio
 sudo ./install.sh --fast-boot --undo   # Restore PNG banners and pre-fast-boot GRUB config
 sudo ./install.sh --ubuntu --undo      # Run inside Ubuntu: restore default Plymouth and Ubuntu GRUB menu
